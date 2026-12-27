@@ -48,6 +48,91 @@ data class ExportCallbacks(
     val onError: (String) -> Unit
 )
 
+object VideoEffectsFactory {
+
+    fun visualEffects(clip: ClipItem?, settings: ProjectSettings): List<Effect> {
+        val effects = mutableListOf<Effect>()
+        if (clip != null) {
+            effects.addAll(filterEffects(clip.filter))
+        }
+        presentationEffect(settings)?.let { effects.add(it) }
+        overlayEffect(settings.overlayText)?.let { effects.add(it) }
+        return effects
+    }
+
+    fun audioProcessors(clip: ClipItem): List<AudioProcessor> {
+        val processors = mutableListOf<AudioProcessor>()
+        if (clip.speed != 1.0f) {
+            processors.add(SpeedChangingAudioProcessor(constantSpeedProvider(clip.speed)))
+        }
+        if (clip.volume > 0.01f && clip.volume != 1.0f) {
+            processors.add(GainAudioProcessor(clip.volume))
+        }
+        return processors
+    }
+
+    fun speedVideoEffect(clip: ClipItem): Effect? {
+        return if (clip.speed != 1.0f) SpeedChangeEffect(constantSpeedProvider(clip.speed)) else null
+    }
+
+    fun constantSpeedProvider(speed: Float): SpeedProvider {
+        val safe = if (speed <= 0f) 1f else speed
+        return object : SpeedProvider {
+            override fun getSpeed(timeUs: Long): Float = safe
+            override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+        }
+    }
+
+    fun filterEffects(filter: VideoFilter): List<Effect> {
+        return when (filter) {
+            VideoFilter.NONE -> emptyList()
+            VideoFilter.BW -> listOf(RgbFilter.createGrayscaleFilter())
+            VideoFilter.BRIGHT -> listOf(Brightness(0.12f))
+            VideoFilter.DARK -> listOf(Brightness(-0.12f))
+            VideoFilter.CONTRAST -> listOf(Contrast(0.25f))
+            VideoFilter.WARM -> listOf(Contrast(0.05f), Brightness(0.03f))
+        }
+    }
+
+    fun presentationEffect(settings: ProjectSettings): Effect? {
+        val ratio = settings.aspectRatio.ratio
+        return if (ratio != null) {
+            Presentation.createForAspectRatio(ratio, Presentation.LAYOUT_SCALE_TO_FIT)
+        } else {
+            Presentation.createForHeight(settings.quality.height)
+        }
+    }
+
+    fun overlayEffect(text: String): OverlayEffect? {
+        val t = text.trim()
+        if (t.isEmpty()) return null
+        val spannable = SpannableString(t)
+        spannable.setSpan(
+            ForegroundColorSpan(Color.WHITE),
+            0,
+            t.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        spannable.setSpan(
+            AbsoluteSizeSpan(38, true),
+            0,
+            t.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        spannable.setSpan(
+            StyleSpan(Typeface.BOLD),
+            0,
+            t.length,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        val overlaySettings = OverlaySettings.Builder()
+            .setAlphaScale(1f)
+            .build()
+        val overlay: TextureOverlay = TextOverlay.createStaticTextOverlay(spannable, overlaySettings)
+        return OverlayEffect(ImmutableList.of(overlay))
+    }
+}
+
 class VideoEngine(private val context: Context) {
 
     private var transformer: Transformer? = null
@@ -65,47 +150,57 @@ class VideoEngine(private val context: Context) {
             return
         }
 
-        if (outputFile.exists()) outputFile.delete()
-        outputFile.parentFile?.mkdirs()
+        try {
+            if (outputFile.exists()) outputFile.delete()
+            outputFile.parentFile?.mkdirs()
 
-        val editedItems = clips.map { clip -> buildEditedMediaItem(clip, settings) }
-        val sequence = EditedMediaItemSequence(editedItems)
-        val composition = Composition.Builder(ImmutableList.of(sequence)).build()
+            val editedItems = clips.map { buildEditedMediaItem(it, settings) }
+            val sequence = EditedMediaItemSequence(editedItems)
+            val composition = Composition.Builder(ImmutableList.of(sequence))
+                .experimentalSetForceAudioTrack(true)
+                .build()
 
-        val listener = object : Transformer.Listener {
-            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                stopProgressPolling()
-                callbacks.onProgress(100)
-                callbacks.onCompleted(outputFile)
+            val listener = object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                    stopProgressPolling()
+                    transformer = null
+                    callbacks.onProgress(100)
+                    callbacks.onCompleted(outputFile)
+                }
+
+                override fun onError(
+                    composition: Composition,
+                    exportResult: ExportResult,
+                    exportException: ExportException
+                ) {
+                    stopProgressPolling()
+                    transformer = null
+                    callbacks.onError(exportException.message ?: exportException.errorCodeName)
+                }
             }
 
-            override fun onError(
-                composition: Composition,
-                exportResult: ExportResult,
-                exportException: ExportException
-            ) {
-                stopProgressPolling()
-                callbacks.onError(exportException.message ?: exportException.errorCodeName)
-            }
+            val videoEncoderSettings = VideoEncoderSettings.Builder()
+                .setBitrate(settings.quality.bitrate)
+                .build()
+            val encoderFactory = DefaultEncoderFactory.Builder(context.applicationContext)
+                .setRequestedVideoEncoderSettings(videoEncoderSettings)
+                .build()
+
+            val t = Transformer.Builder(context.applicationContext)
+                .setVideoMimeType(MimeTypes.VIDEO_H264)
+                .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                .setEncoderFactory(encoderFactory)
+                .addListener(listener)
+                .build()
+
+            transformer = t
+            t.start(composition, outputFile.absolutePath)
+            startProgressPolling(callbacks)
+        } catch (e: Exception) {
+            stopProgressPolling()
+            transformer = null
+            callbacks.onError(e.message ?: "تعذر بدء التصدير")
         }
-
-        val videoEncoderSettings = VideoEncoderSettings.Builder()
-            .setBitrate(settings.quality.bitrate)
-            .build()
-        val encoderFactory = DefaultEncoderFactory.Builder(context.applicationContext)
-            .setRequestedVideoEncoderSettings(videoEncoderSettings)
-            .build()
-
-        val t = Transformer.Builder(context.applicationContext)
-            .setVideoMimeType(MimeTypes.VIDEO_H264)
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .setEncoderFactory(encoderFactory)
-            .addListener(listener)
-            .build()
-
-        transformer = t
-        t.start(composition, outputFile.absolutePath)
-        startProgressPolling(callbacks)
     }
 
     fun cancel() {
@@ -150,96 +245,38 @@ class VideoEngine(private val context: Context) {
             .setClippingConfiguration(clipping)
             .build()
 
-        val audioProcessors = mutableListOf<AudioProcessor>()
-        val videoEffects = mutableListOf<Effect>()
-
-        if (clip.speed != 1.0f) {
-            val provider = constantSpeedProvider(clip.speed)
-            videoEffects.add(SpeedChangeEffect(provider))
-            if (clip.volume > 0.01f) {
-                audioProcessors.add(SpeedChangingAudioProcessor(provider))
+        val audioProcessors = VideoEffectsFactory.audioProcessors(clip).toMutableList()
+        val videoEffects = VideoEffectsFactory.visualEffects(clip, settings).toMutableList()
+        if (clip.volume <= 0.01f) {
+            audioProcessors.clear()
+            clip.speed.takeIf { it != 1.0f }?.let {
+                audioProcessors.add(SpeedChangingAudioProcessor(VideoEffectsFactory.constantSpeedProvider(it)))
             }
         }
-        filterEffects(clip.filter).forEach { videoEffects.add(it) }
-        presentationEffect(settings)?.let { videoEffects.add(it) }
-        overlayEffect(settings.overlayText)?.let { videoEffects.add(it) }
-
-        if (clip.volume > 0.01f && clip.volume != 1.0f) {
-            audioProcessors.add(GainAudioProcessor(clip.volume))
-        }
+        VideoEffectsFactory.speedVideoEffect(clip)?.let { videoEffects.add(0, it) }
 
         val effects = Effects(audioProcessors, videoEffects)
 
         return EditedMediaItem.Builder(mediaItem)
             .setEffects(effects)
             .setRemoveAudio(clip.volume <= 0.01f)
-            .setFlattenForSlowMotion(true)
             .build()
-    }
-
-    private fun constantSpeedProvider(speed: Float): SpeedProvider {
-        return object : SpeedProvider {
-            override fun getSpeed(timeUs: Long): Float = speed
-            override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
-        }
-    }
-
-    private fun filterEffects(filter: VideoFilter): List<Effect> {
-        return when (filter) {
-            VideoFilter.NONE -> emptyList()
-            VideoFilter.BW -> listOf(RgbFilter.createGrayscaleFilter())
-            VideoFilter.BRIGHT -> listOf(Brightness(0.12f))
-            VideoFilter.DARK -> listOf(Brightness(-0.12f))
-            VideoFilter.CONTRAST -> listOf(Contrast(0.25f))
-            VideoFilter.WARM -> listOf(Contrast(0.05f), Brightness(0.03f))
-        }
-    }
-
-    private fun presentationEffect(settings: ProjectSettings): Effect? {
-        val ratio = settings.aspectRatio.ratio
-        return if (ratio != null) {
-            Presentation.createForAspectRatio(ratio, Presentation.LAYOUT_SCALE_TO_FIT)
-        } else {
-            Presentation.createForHeight(settings.quality.height)
-        }
-    }
-
-    private fun overlayEffect(text: String): OverlayEffect? {
-        val t = text.trim()
-        if (t.isEmpty()) return null
-        val spannable = SpannableString(t)
-        spannable.setSpan(
-            ForegroundColorSpan(Color.WHITE),
-            0,
-            t.length,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
-        spannable.setSpan(
-            AbsoluteSizeSpan(38, true),
-            0,
-            t.length,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
-        spannable.setSpan(
-            StyleSpan(Typeface.BOLD),
-            0,
-            t.length,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
-        val overlaySettings = OverlaySettings.Builder()
-            .setAlphaScale(1f)
-            .build()
-        val overlay: TextureOverlay = TextOverlay.createStaticTextOverlay(spannable, overlaySettings)
-        return OverlayEffect(ImmutableList.of(overlay))
     }
 }
 
 class GainAudioProcessor(private val gain: Float) : BaseAudioProcessor() {
+    private var inputEncoding: Int = C.ENCODING_PCM_16BIT
+
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
+        inputEncoding = inputAudioFormat.encoding
+        if (inputEncoding != C.ENCODING_PCM_16BIT && inputEncoding != C.ENCODING_PCM_FLOAT) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
-        return inputAudioFormat
+        return AudioProcessor.AudioFormat(
+            inputAudioFormat.sampleRate,
+            inputAudioFormat.channelCount,
+            C.ENCODING_PCM_16BIT
+        )
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -247,15 +284,28 @@ class GainAudioProcessor(private val gain: Float) : BaseAudioProcessor() {
         val limit = inputBuffer.limit()
         val size = limit - pos
         if (size <= 0) return
-        val out = replaceOutputBuffer(size)
-        val src = inputBuffer.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        val dst = out.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-        val samples = size / 2
-        for (i in 0 until samples) {
-            val v = (src.get(i) * gain).toInt()
-            dst.put(i, v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+
+        if (inputEncoding == C.ENCODING_PCM_FLOAT) {
+            val count = size / 4
+            val out = replaceOutputBuffer(count * 2)
+            val src = inputBuffer.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            val dst = out.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            for (i in 0 until count) {
+                val v = (src.get(i) * gain * Short.MAX_VALUE).toInt()
+                dst.put(i, v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+            }
+            out.limit(count * 2)
+        } else {
+            val count = size / 2
+            val out = replaceOutputBuffer(count * 2)
+            val src = inputBuffer.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            val dst = out.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+            for (i in 0 until count) {
+                val v = (src.get(i) * gain).toInt()
+                dst.put(i, v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+            }
+            out.limit(count * 2)
         }
-        out.limit(size)
         inputBuffer.position(limit)
     }
 }

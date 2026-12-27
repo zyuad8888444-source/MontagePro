@@ -11,6 +11,8 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -21,6 +23,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -31,6 +35,7 @@ import com.montagepro.app.engine.ClipItem
 import com.montagepro.app.engine.ExportCallbacks
 import com.montagepro.app.engine.ExportQuality
 import com.montagepro.app.engine.ProjectSettings
+import com.montagepro.app.engine.VideoEffectsFactory
 import com.montagepro.app.engine.VideoEngine
 import com.montagepro.app.engine.VideoFilter
 import kotlinx.coroutines.Dispatchers
@@ -86,20 +91,59 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupPlayer() {
-        player = ExoPlayer.Builder(this).build().also {
-            binding.playerView.player = it
+        player = ExoPlayer.Builder(this).build().also { p ->
+            p.setVideoEffects(emptyList())
+            p.addListener(object : Player.Listener {
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    updatePlayPauseButton(playWhenReady)
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    updatePlayPauseButton(player?.playWhenReady == true && playbackState != Player.STATE_ENDED)
+                }
+            })
+            binding.playerView.player = p
         }
+    }
+
+    private fun updatePlayPauseButton(playing: Boolean) {
+        binding.btnPlayPause.setIconResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
+        binding.btnPlayPause.setText(if (playing) R.string.pause else R.string.play)
     }
 
     private fun setupActions() {
         binding.btnAdd.setOnClickListener { ensurePermissionAndPick() }
         binding.btnExport.setOnClickListener { startExport() }
+        binding.btnPlayPause.setOnClickListener {
+            val p = player ?: return@setOnClickListener
+            if (currentClip() == null) {
+                toast(getString(R.string.select_at_least_one))
+                return@setOnClickListener
+            }
+            if (p.playWhenReady) {
+                p.pause()
+            } else {
+                if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+                    playClip(currentClip()!!)
+                } else {
+                    p.playWhenReady = true
+                }
+            }
+        }
     }
 
     private fun setupChips() {
         buildFilterChips()
         buildRatioChips()
         buildQualityChips()
+        binding.inputOverlayText.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                settings.overlayText = s?.toString().orEmpty()
+                applyLiveEffects()
+            }
+        })
     }
 
     private fun buildFilterChips() {
@@ -111,7 +155,7 @@ class MainActivity : AppCompatActivity() {
                 clip.filter = filter
                 adapter.notifyItemChanged(selectedIndex)
                 buildFilterChips()
-                refreshUi()
+                applyLiveEffects()
             }
             binding.filterChips.addView(tv)
         }
@@ -124,6 +168,7 @@ class MainActivity : AppCompatActivity() {
             tv.setOnClickListener {
                 settings.aspectRatio = option
                 buildRatioChips()
+                applyLiveEffects()
             }
             binding.ratioChips.addView(tv)
         }
@@ -136,6 +181,7 @@ class MainActivity : AppCompatActivity() {
             tv.setOnClickListener {
                 settings.quality = q
                 buildQualityChips()
+                applyLiveEffects()
             }
             binding.qualityChips.addView(tv)
         }
@@ -167,6 +213,12 @@ class MainActivity : AppCompatActivity() {
             updateTrimLabel(clip)
             adapter.notifyItemChanged(selectedIndex)
         }
+        binding.sliderStart.addOnSliderTouchListener(object : com.google.android.material.slider.Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: com.google.android.material.slider.Slider) {}
+            override fun onStopTrackingTouch(slider: com.google.android.material.slider.Slider) {
+                currentClip()?.let { playClip(it) }
+            }
+        })
         binding.sliderEnd.addOnChangeListener { _, value, fromUser ->
             if (!fromUser || suppressEditorCallbacks) return@addOnChangeListener
             val clip = currentClip() ?: return@addOnChangeListener
@@ -175,13 +227,19 @@ class MainActivity : AppCompatActivity() {
             updateTrimLabel(clip)
             adapter.notifyItemChanged(selectedIndex)
         }
+        binding.sliderEnd.addOnSliderTouchListener(object : com.google.android.material.slider.Slider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: com.google.android.material.slider.Slider) {}
+            override fun onStopTrackingTouch(slider: com.google.android.material.slider.Slider) {
+                currentClip()?.let { playClip(it) }
+            }
+        })
         binding.sliderSpeed.addOnChangeListener { _, value, fromUser ->
             if (!fromUser || suppressEditorCallbacks) return@addOnChangeListener
             val clip = currentClip() ?: return@addOnChangeListener
             clip.speed = value
             binding.speedValue.text = String.format("%.2fx", value)
             adapter.notifyItemChanged(selectedIndex)
-            refreshUi()
+            applyLiveEffects()
         }
         binding.sliderVolume.addOnChangeListener { _, value, fromUser ->
             if (!fromUser || suppressEditorCallbacks) return@addOnChangeListener
@@ -189,7 +247,16 @@ class MainActivity : AppCompatActivity() {
             clip.volume = value
             binding.volumeValue.text = "${(value * 100).toInt()}%"
             adapter.notifyItemChanged(selectedIndex)
+            applyLiveEffects()
         }
+    }
+
+    private fun applyLiveEffects() {
+        val p = player ?: return
+        val clip = currentClip()
+        p.setVideoEffects(VideoEffectsFactory.visualEffects(clip, settings))
+        p.playbackParameters = PlaybackParameters(clip?.speed?.takeIf { it > 0f } ?: 1f)
+        p.volume = clip?.volume ?: 1f
     }
 
     private fun ensurePermissionAndPick() {
@@ -345,6 +412,7 @@ class MainActivity : AppCompatActivity() {
                     .build()
             )
             .build()
+        applyLiveEffects()
         p.setMediaItem(mediaItem)
         p.prepare()
         p.playWhenReady = true
@@ -362,6 +430,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "${clips.size} مقطع • المدة ${ClipsAdapter.formatMs(total)}"
         }
+        applyLiveEffects()
     }
 
     private fun isSelectedForFilter(filter: VideoFilter): Boolean {

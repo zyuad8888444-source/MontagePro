@@ -52,4 +52,6 @@
     <string name="export_location">مكان الحفظ</string>
     <string name="permission_needed">نحتاج صلاحية الوصول للفيديوهات</string>
     <string name="select_at_least_one">اختر مقطع واحد على الأقل</string>
+    <string name="play">تشغيل</string>
+    <string name="pause">إيقاف</string>
 </resources>
