@@ -10,15 +10,20 @@ import android.text.SpannableString
 import android.text.style.AbsoluteSizeSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.audio.SpeedChangingAudioProcessor
+import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.effect.Brightness
 import androidx.media3.effect.Contrast
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.RgbFilter
-import androidx.media3.effect.StaticOverlaySettings
+import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextOverlay
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
@@ -33,6 +38,8 @@ import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import com.google.common.collect.ImmutableList
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class ExportCallbacks(
     val onProgress: (Int) -> Unit,
@@ -111,7 +118,8 @@ class VideoEngine(private val context: Context) {
         val runnable = object : Runnable {
             override fun run() {
                 val current = transformer ?: return
-                val state = runCatching { current.getProgress(holder) }.getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
+                val state = runCatching { current.getProgress(holder) }
+                    .getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
                 if (state != Transformer.PROGRESS_STATE_NOT_STARTED) {
                     callbacks.onProgress(holder.progress.coerceIn(0, 99))
                 }
@@ -141,29 +149,38 @@ class VideoEngine(private val context: Context) {
             .setClippingConfiguration(clipping)
             .build()
 
+        val audioProcessors = mutableListOf<AudioProcessor>()
         val videoEffects = mutableListOf<Effect>()
+
+        if (clip.speed != 1.0f) {
+            val provider = constantSpeedProvider(clip.speed)
+            videoEffects.add(SpeedChangeEffect(provider))
+            if (clip.volume > 0.01f) {
+                audioProcessors.add(SpeedChangingAudioProcessor(provider))
+            }
+        }
         filterEffects(clip.filter).forEach { videoEffects.add(it) }
         presentationEffect(settings)?.let { videoEffects.add(it) }
         overlayEffect(settings.overlayText)?.let { videoEffects.add(it) }
 
-        val effects = Effects(
-            /* audioProcessors = */ emptyList(),
-            /* videoEffects = */ videoEffects
-        )
+        if (clip.volume > 0.01f && clip.volume != 1.0f) {
+            audioProcessors.add(GainAudioProcessor(clip.volume))
+        }
 
-        val builder = EditedMediaItem.Builder(mediaItem)
+        val effects = Effects(audioProcessors, videoEffects)
+
+        return EditedMediaItem.Builder(mediaItem)
             .setEffects(effects)
             .setRemoveAudio(clip.volume <= 0.01f)
             .setFlattenForSlowMotion(true)
+            .build()
+    }
 
-        if (clip.speed != 1.0f) {
-            builder.setSpeed(clip.speed)
+    private fun constantSpeedProvider(speed: Float): SpeedProvider {
+        return object : SpeedProvider {
+            override fun getSpeed(timeUs: Long): Float = speed
+            override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
         }
-        if (clip.volume > 0.01f && clip.volume != 1.0f) {
-            builder.setVolume(clip.volume)
-        }
-
-        return builder.build()
     }
 
     private fun filterEffects(filter: VideoFilter): List<Effect> {
@@ -208,10 +225,36 @@ class VideoEngine(private val context: Context) {
             t.length,
             Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
         )
-        val overlaySettings = StaticOverlaySettings.Builder()
+        val overlaySettings = OverlaySettings.Builder()
             .setAlphaScale(1f)
             .build()
         val overlay: TextureOverlay = TextOverlay.createStaticTextOverlay(spannable, overlaySettings)
         return OverlayEffect(ImmutableList.of(overlay))
+    }
+}
+
+class GainAudioProcessor(private val gain: Float) : BaseAudioProcessor() {
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
+            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
+        }
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val pos = inputBuffer.position()
+        val limit = inputBuffer.limit()
+        val size = limit - pos
+        if (size <= 0) return
+        val out = replaceOutputBuffer(size)
+        val src = inputBuffer.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val dst = out.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val samples = size / 2
+        for (i in 0 until samples) {
+            val v = (src.get(i) * gain).toInt()
+            dst.put(i, v.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+        }
+        out.limit(size)
+        inputBuffer.position(limit)
     }
 }

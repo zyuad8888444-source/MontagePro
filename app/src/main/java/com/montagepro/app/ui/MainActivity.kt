@@ -111,7 +111,7 @@ class MainActivity : AppCompatActivity() {
                 clip.filter = filter
                 adapter.notifyItemChanged(selectedIndex)
                 buildFilterChips()
-                refreshMeta()
+                refreshUi()
             }
             binding.filterChips.addView(tv)
         }
@@ -181,7 +181,7 @@ class MainActivity : AppCompatActivity() {
             clip.speed = value
             binding.speedValue.text = String.format("%.2fx", value)
             adapter.notifyItemChanged(selectedIndex)
-            refreshMeta()
+            refreshUi()
         }
         binding.sliderVolume.addOnChangeListener { _, value, fromUser ->
             if (!fromUser || suppressEditorCallbacks) return@addOnChangeListener
